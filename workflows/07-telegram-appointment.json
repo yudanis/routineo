@@ -1,0 +1,346 @@
+{
+  "id": "TgApptPoc000001",
+  "name": "Telegram Doctor Appointment (POC)",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "updates": [
+          "message"
+        ],
+        "additionalFields": {}
+      },
+      "id": "a1000000-0000-4000-8000-000000000001",
+      "name": "Telegram Trigger",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -760,
+        300
+      ],
+      "webhookId": "de42df65-3766-4c09-aefd-6cfcf2cf2188"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Convert a Telegram update to the canonical message envelope used by the core.\nconst update = $input.first().json;\nconst msg = update.message || update.edited_message || null;\nif (!msg || !msg.chat || msg.chat.id === undefined) return [];\nconst text = (msg.text || '').trim();\nconst from = msg.from || {};\nconst userName = [from.first_name, from.last_name].filter(Boolean).join(' ') || from.username || 'there';\nreturn [{\n  json: {\n    channel: 'telegram',\n    chat_id: String(msg.chat.id),\n    user_name: userName,\n    text,\n    message_id: msg.message_id !== undefined ? String(msg.message_id) : '',\n    update_id: String(update.update_id),\n    has_text: Boolean(text),\n    staff_chat_id: $env.TELEGRAM_CHAT_ID || ''\n  }\n}];"
+      },
+      "id": "a1000000-0000-4000-8000-000000000002",
+      "name": "Normalize",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -520,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "database",
+        "operation": "executeQuery",
+        "query": "=WITH ins AS (\n  INSERT INTO processed_updates (channel, update_id)\n  VALUES ('{{ $json.channel }}', '{{ $json.update_id }}')\n  ON CONFLICT DO NOTHING\n  RETURNING 1\n)\nSELECT EXISTS (SELECT 1 FROM ins) AS is_new;",
+        "options": {}
+      },
+      "id": "a1000000-0000-4000-8000-000000000003",
+      "name": "Dedupe Update",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        -280,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "RoutineoPgCred01",
+          "name": "Routineo Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "return $input.all().filter((item) => {\n  const value = item.json.is_new;\n  return value === true || value === 't' || value === 1 || value === 'true';\n});"
+      },
+      "id": "a1000000-0000-4000-8000-000000000004",
+      "name": "Only New Update",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -40,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "database",
+        "operation": "executeQuery",
+        "query": "SELECT ensure_slots();",
+        "options": {}
+      },
+      "id": "a1000000-0000-4000-8000-000000000005",
+      "name": "Ensure Slots",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        200,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "RoutineoPgCred01",
+          "name": "Routineo Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "database",
+        "operation": "executeQuery",
+        "query": "=SELECT\n  COALESCE((SELECT row_to_json(s) FROM (\n    SELECT step, specialty, slot_date::text AS slot_date, slot_id, patient_name, locale, off_topic_count, failed_attempts\n    FROM conversation_state\n    WHERE channel = 'telegram' AND chat_id = '{{ $('Normalize').first().json.chat_id }}'\n  ) s), '{}'::json) AS state,\n  COALESCE((SELECT json_agg(d) FROM (\n    SELECT id, name, specialty, specialty_label\n    FROM doctors\n    WHERE active\n    ORDER BY specialty_label, name\n  ) d), '[]'::json) AS doctors,\n  COALESCE((SELECT json_agg(sl) FROM (\n    SELECT id, doctor_id, doctor_name, specialty, slot_date::text AS slot_date, slot_time\n    FROM doctor_slots\n    WHERE status = 'available'\n      AND slot_date >= CURRENT_DATE\n      AND slot_date <= CURRENT_DATE + 30\n    ORDER BY slot_date, slot_time, doctor_name\n    LIMIT 600\n  ) sl), '[]'::json) AS slots,\n  COALESCE((SELECT json_agg(a) FROM (\n    SELECT id, appointment_date::text AS appointment_date, appointment_time, doctor, specialty, status\n    FROM appointments\n    WHERE channel = 'telegram'\n      AND chat_id = '{{ $('Normalize').first().json.chat_id }}'\n      AND appointment_date >= CURRENT_DATE\n      AND status IN ('pending', 'confirmed')\n    ORDER BY appointment_date, appointment_time\n  ) a), '[]'::json) AS appointments;",
+        "options": {}
+      },
+      "id": "a1000000-0000-4000-8000-000000000006",
+      "name": "Load Context",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        440,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "RoutineoPgCred01",
+          "name": "Routineo Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Route one normalized Telegram message through the appointment state machine.\n// Input: context row from Postgres (state, doctors, slots, appointments).\n// Output: reply, staff notification, and a SQL script to apply.\n\nconst msg = $('Normalize').first().json;\nconst ctx = $input.first().json;\n\nconst parse = (value, fallback) => {\n  if (value === null || value === undefined) return fallback;\n  if (typeof value === 'string') {\n    try { return JSON.parse(value); } catch { return fallback; }\n  }\n  return value;\n};\n\nconst state = Object.assign(\n  { step: 'idle', specialty: null, slot_date: null, slot_id: null, patient_name: null, locale: 'en', off_topic_count: 0, failed_attempts: 0 },\n  parse(ctx.state, {})\n);\nconst doctors = parse(ctx.doctors, []);\nconst slots = parse(ctx.slots, []);\nconst appointments = parse(ctx.appointments, []);\n\nconst chatId = String(msg.chat_id);\nconst staffChatId = msg.staff_chat_id || '';\nconst raw = msg.text || '';\nconst text = raw.trim();\nconst lower = text.toLowerCase();\n\nlet locale = state.locale === 'id' ? 'id' : 'en';\nconst idHints = /\\b(mau|saya|aku|daftar|dokter|gigi|anak|umum|besok|hari|jam|tanggal|pukul|terima|kasih|batal|tidak|nggak|gak|apa|berapa|dimana|alamat|buka|tutup|halo|selamat|periksa|konsultasi|biaya|harga|parkir|pagi|siang|malam)\\b/i;\nif (idHints.test(lower)) locale = 'id';\n\nconst STR = {\n  en: {\n    welcome: \"Hi {name}! 👋 I can help you book a doctor appointment.\\n\\n1. Book appointment\\n2. My appointments\\n3. Clinic info\\n4. Talk to a human\\n\\nReply with a number or /book.\",\n    choose_specialty: \"Which specialty do you need?\\n\\n{options}\\n\\nReply with a number, or /cancel.\",\n    choose_date: \"Available dates for {specialty}:\\n\\n{options}\\n\\nReply with a number, or /cancel.\",\n    choose_time: \"Available times on {date}:\\n\\n{options}\\n\\nReply with a number, or /cancel.\",\n    ask_name: \"What name should the appointment be under?\",\n    confirm: \"Please confirm:\\n\\nSpecialty: {specialty}\\nDoctor: {doctor}\\nDate: {date}\\nTime: {time}\\nName: {name}\\n\\nReply yes to confirm or no to cancel.\",\n    booked: \"✅ Appointment confirmed!\\n\\n{specialty} with {doctor}\\n{date} at {time}\\nName: {name}\\n\\nWe'll send a reminder before your visit.\",\n    canceled: \"Okay, canceled. Send /book to start again.\",\n    off_topic: \"I can help with clinic appointments and basic clinic info. You can:\\n\\n1. Book an appointment\\n2. Talk to a human\\n\\nReply 1 or 2.\",\n    escalate: \"I'll connect you with our staff. They'll follow up here shortly.\",\n    emergency: \"⚠️ This sounds urgent. Please call your local emergency number or go to the nearest emergency room now. I'm also notifying our staff.\",\n    invalid: \"Sorry, I didn't get that.\\n\\n{prompt}\",\n    unsupported: \"I can only handle text messages right now. Please type your message.\",\n    no_slots: \"Sorry, there are no available slots for that option right now. I'll connect you with our staff.\",\n    status_none: \"You have no upcoming appointments. Send /book to make one.\",\n    status_list: \"Your upcoming appointments:\\n\\n{list}\\n\\nSend /book to book another.\",\n    lang_set: \"Language set to English.\",\n    faq_hours: \"Our clinic is open Monday–Friday, 09:00–17:00.\",\n    faq_address: \"We're at 123 Health Street, Jakarta. (Update this address in the workflow.)\",\n    faq_price: \"Consultation starts at Rp 150,000. Final pricing depends on the doctor and treatment.\",\n    faq_parking: \"Yes, there is parking available at the clinic.\",\n    clinic_info: \"Clinic info:\\n\\n• Hours: Monday–Friday, 09:00–17:00\\n• Address: 123 Health Street, Jakarta (update in workflow)\\n• Consultation: from Rp 150,000\\n• Parking: available\",\n    menu_nudge: \"\\n\\nSend /book to book an appointment or /human to talk to staff.\",\n    status_in_flow: \"\\n\\nYou can continue your booking or send /cancel to stop.\"\n  },\n  id: {\n    welcome: \"Halo {name}! 👋 Saya bisa membantu Anda membuat janji dengan dokter.\\n\\n1. Buat janji\\n2. Janji saya\\n3. Info klinik\\n4. Bicara dengan staf\\n\\nBalas dengan angka atau /book.\",\n    choose_specialty: \"Spesialisasi apa yang Anda butuhkan?\\n\\n{options}\\n\\nBalas dengan angka, atau /cancel.\",\n    choose_date: \"Tanggal yang tersedia untuk {specialty}:\\n\\n{options}\\n\\nBalas dengan angka, atau /cancel.\",\n    choose_time: \"Jam yang tersedia pada {date}:\\n\\n{options}\\n\\nBalas dengan angka, atau /cancel.\",\n    ask_name: \"Atas nama siapa janji ini dibuat?\",\n    confirm: \"Mohon konfirmasi:\\n\\nSpesialisasi: {specialty}\\nDokter: {doctor}\\nTanggal: {date}\\nJam: {time}\\nNama: {name}\\n\\nBalas ya untuk konfirmasi atau tidak untuk membatalkan.\",\n    booked: \"✅ Janji berhasil dibuat!\\n\\n{specialty} dengan {doctor}\\n{date} pukul {time}\\nNama: {name}\\n\\nKami akan mengirim pengingat sebelum kunjungan.\",\n    canceled: \"Baik, dibatalkan. Kirim /book untuk memulai lagi.\",\n    off_topic: \"Saya hanya bisa membantu janji dokter dan info dasar klinik. Anda bisa:\\n\\n1. Buat janji\\n2. Bicara dengan staf\\n\\nBalas 1 atau 2.\",\n    escalate: \"Saya akan menghubungkan Anda dengan staf kami. Mereka akan menindaklanjuti di sini.\",\n    emergency: \"⚠️ Ini terdengar darurat. Segera hubungi nomor darurat setempat atau pergi ke IGD terdekat. Saya juga sedang memberi tahu staf kami.\",\n    invalid: \"Maaf, saya tidak mengerti.\\n\\n{prompt}\",\n    unsupported: \"Saat ini saya hanya bisa menangani pesan teks. Silakan ketik pesan Anda.\",\n    no_slots: \"Maaf, tidak ada slot tersedia untuk pilihan itu saat ini. Saya akan menghubungkan Anda dengan staf.\",\n    status_none: \"Anda belum memiliki janji mendatang. Kirim /book untuk membuat janji.\",\n    status_list: \"Janji mendatang Anda:\\n\\n{list}\\n\\nKirim /book untuk membuat janji lain.\",\n    lang_set: \"Bahasa diatur ke Indonesia.\",\n    faq_hours: \"Klinik buka Senin–Jumat, 09:00–17:00.\",\n    faq_address: \"Kami di Jalan Sehat 123, Jakarta. (Perbarui alamat ini di workflow.)\",\n    faq_price: \"Konsultasi mulai dari Rp 150.000. Harga akhir tergantung dokter dan tindakan.\",\n    faq_parking: \"Ya, tersedia parkir di klinik.\",\n    clinic_info: \"Info klinik:\\n\\n• Jam: Senin–Jumat, 09:00–17:00\\n• Alamat: Jalan Sehat 123, Jakarta (perbarui di workflow)\\n• Konsultasi: mulai Rp 150.000\\n• Parkir: tersedia\",\n    menu_nudge: \"\\n\\nKirim /book untuk membuat janji atau /human untuk bicara dengan staf.\",\n    status_in_flow: \"\\n\\nAnda bisa melanjutkan booking atau kirim /cancel untuk berhenti.\"\n  }\n};\n\nconst t = (key, vars = {}) => {\n  let out = (STR[locale] && STR[locale][key]) || STR.en[key] || key;\n  for (const [name, value] of Object.entries(vars)) out = out.split(`{${name}}`).join(String(value));\n  return out;\n};\n\nconst SPECIALTY_ID = { general: 'Dokter Umum', dentist: 'Dokter Gigi', pediatric: 'Dokter Anak' };\nconst specialtyLabel = (slug, fallback) => (locale === 'id' ? (SPECIALTY_ID[slug] || fallback || slug) : (fallback || slug));\nconst fmtDate = (iso) => {\n  const date = new Date(`${iso}T00:00:00`);\n  return new Intl.DateTimeFormat(locale === 'id' ? 'id-ID' : 'en-GB', {\n    weekday: 'short', day: 'numeric', month: 'short', year: 'numeric'\n  }).format(date);\n};\nconst esc = (value) => (value === null || value === undefined ? 'NULL' : `'${String(value).replace(/'/g, \"''\")}'`);\nconst num = (value) => (value === null || value === undefined || value === '' ? 'NULL' : String(Number(value)));\n\nconst emergency = /\\b(chest pain|heart attack|can'?t breathe|cannot breathe|shortness of breath|unconscious|passed out|severe bleeding|bleeding heavily|stroke|seizure|suicid\\w*|overdose|nyeri dada|sesak napas|tidak bisa bernapas|pingsan|perdarahan hebat|kejang|bunuh diri)\\b/i;\nconst humanIntent = /\\b(human|agent|staff|admin|cs|manusia|orang|staf)\\b/i;\nconst bookingIntent = /\\b(book|booking|appointment|schedule|daftar|periksa|konsultasi|janji|mau ke dokter)\\b/i;\nconst yesIntent = /^(yes|y|ya|ok|oke|okay|confirm|betul|benar|siap)$/i;\nconst noIntent = /^(no|n|tidak|nggak|gak|batal|cancel)$/i;\n\nconst uniqueSpecialties = () => {\n  const seen = new Map();\n  for (const doctor of doctors) {\n    if (!seen.has(doctor.specialty)) {\n      seen.set(doctor.specialty, { slug: doctor.specialty, label: doctor.specialty_label });\n    }\n  }\n  return [...seen.values()].sort((a, b) => a.label.localeCompare(b.label));\n};\nconst optionsText = (items, labelOf) => items.map((item, index) => `${index + 1}. ${labelOf(item)}`).join('\\n');\nconst datesFor = (specialty) => [...new Set(slots.filter((slot) => slot.specialty === specialty).map((slot) => slot.slot_date))].sort().slice(0, 7);\nconst timesFor = (specialty, date) => [...new Set(slots.filter((slot) => slot.specialty === specialty && slot.slot_date === date).map((slot) => slot.slot_time))].sort();\nconst slotById = (id) => slots.find((slot) => Number(slot.id) === Number(id));\nconst pickIndex = (value, length) => {\n  const match = value.match(/^\\s*(\\d+)\\s*$/);\n  if (!match) return null;\n  const index = Number(match[1]);\n  return index >= 1 && index <= length ? index - 1 : null;\n};\nconst normalizeTime = (value) => {\n  const match = value.match(/^\\s*(\\d{1,2})(?::(\\d{2}))?\\s*$/);\n  if (!match) return null;\n  return `${String(match[1]).padStart(2, '0')}:${match[2] || '00'}`;\n};\n\nconst nextState = {\n  step: state.step || 'idle',\n  specialty: state.specialty || null,\n  slot_date: state.slot_date || null,\n  slot_id: state.slot_id || null,\n  patient_name: state.patient_name || null,\n  locale,\n  off_topic_count: Number(state.off_topic_count || 0),\n  failed_attempts: Number(state.failed_attempts || 0)\n};\nconst resetState = () => {\n  nextState.step = 'idle';\n  nextState.specialty = null;\n  nextState.slot_date = null;\n  nextState.slot_id = null;\n  nextState.patient_name = null;\n  nextState.failed_attempts = 0;\n};\n\nconst buildSql = (extras = {}) => {\n  const parts = [\n    `INSERT INTO conversation_state (channel, chat_id, step, specialty, slot_date, slot_id, patient_name, locale, off_topic_count, failed_attempts, updated_at)\nVALUES ('telegram', ${esc(chatId)}, ${esc(nextState.step)}, ${esc(nextState.specialty)}, ${nextState.slot_date ? esc(nextState.slot_date) : 'NULL'}, ${num(nextState.slot_id)}, ${nextState.patient_name ? esc(nextState.patient_name) : 'NULL'}, ${esc(nextState.locale)}, ${Number(nextState.off_topic_count) || 0}, ${Number(nextState.failed_attempts) || 0}, NOW())\nON CONFLICT (channel, chat_id) DO UPDATE SET step = EXCLUDED.step, specialty = EXCLUDED.specialty, slot_date = EXCLUDED.slot_date, slot_id = EXCLUDED.slot_id, patient_name = EXCLUDED.patient_name, locale = EXCLUDED.locale, off_topic_count = EXCLUDED.off_topic_count, failed_attempts = EXCLUDED.failed_attempts, updated_at = NOW();`\n  ];\n\n  if (extras.escalation) {\n    parts.push(`INSERT INTO escalations (phone, message, reason, status, channel, chat_id)\nVALUES (${esc(chatId)}, ${esc(raw || '(no text)')}, ${esc(extras.escalation)}, 'open', 'telegram', ${esc(chatId)});`);\n  }\n\n  if (extras.appointment) {\n    const appointment = extras.appointment;\n    parts.push(`INSERT INTO appointments (phone, patient_name, treatment, appointment_date, appointment_time, status, channel, chat_id, doctor, specialty, slot_id)\nVALUES (${esc(chatId)}, ${esc(appointment.patient_name)}, ${esc(specialtyLabel(appointment.specialty, appointment.specialty))}, ${esc(appointment.slot_date)}, ${esc(appointment.slot_time)}, 'confirmed', 'telegram', ${esc(chatId)}, ${esc(appointment.doctor_name)}, ${esc(appointment.specialty)}, ${num(appointment.slot_id)})\nON CONFLICT (slot_id) DO NOTHING;`);\n    parts.push(`UPDATE doctor_slots SET status = 'booked' WHERE id = ${num(appointment.slot_id)};`);\n  }\n\n  parts.push(`INSERT INTO messages (channel, chat_id, direction, text)\nVALUES ('telegram', ${esc(chatId)}, 'in', ${esc(raw || '')}), ('telegram', ${esc(chatId)}, 'out', ${esc(extras.reply || '')});`);\n\n  return parts.join('\\n');\n};\n\nconst result = (reply, extras = {}) => {\n  const notify = Boolean(extras.escalation && staffChatId);\n  const staffMessage = extras.escalation\n    ? `🚨 Escalation: ${extras.escalation}\\nChat: ${chatId} (${msg.user_name || 'unknown'})\\nMessage: ${raw || '(no text)'}`\n    : '';\n  return [{\n    json: {\n      chat_id: chatId,\n      reply,\n      notify_staff: notify,\n      staff_chat_id: staffChatId,\n      staff_message: staffMessage,\n      sql: buildSql({ ...extras, reply })\n    }\n  }];\n};\n\nconst promptForStep = () => {\n  if (nextState.step === 'choose_specialty') {\n    const specialties = uniqueSpecialties();\n    return t('choose_specialty', { options: optionsText(specialties, (item) => specialtyLabel(item.slug, item.label)) });\n  }\n  if (nextState.step === 'choose_date') {\n    const dates = datesFor(nextState.specialty);\n    return t('choose_date', {\n      specialty: specialtyLabel(nextState.specialty, nextState.specialty),\n      options: optionsText(dates, fmtDate)\n    });\n  }\n  if (nextState.step === 'choose_time') {\n    const times = timesFor(nextState.specialty, nextState.slot_date);\n    return t('choose_time', {\n      date: fmtDate(nextState.slot_date),\n      options: optionsText(times, (time) => time)\n    });\n  }\n  if (nextState.step === 'patient_name') return t('ask_name');\n  if (nextState.step === 'confirm') {\n    const slot = slotById(nextState.slot_id);\n    return t('confirm', {\n      specialty: specialtyLabel(nextState.specialty, nextState.specialty),\n      doctor: slot ? slot.doctor_name : '-',\n      date: slot ? fmtDate(slot.slot_date) : '-',\n      time: slot ? slot.slot_time : '-',\n      name: nextState.patient_name || '-'\n    });\n  }\n  return t('welcome', { name: msg.user_name || 'there' });\n};\n\nconst invalid = () => {\n  nextState.failed_attempts = Number(nextState.failed_attempts || 0) + 1;\n  if (nextState.failed_attempts >= 3) {\n    resetState();\n    return result(t('escalate'), { escalation: 'too_many_invalid_attempts' });\n  }\n  return result(t('invalid', { prompt: promptForStep() }));\n};\n\nconst startBooking = () => {\n  const specialties = uniqueSpecialties();\n  if (!specialties.length) {\n    resetState();\n    return result(t('no_slots'), { escalation: 'no_specialties_configured' });\n  }\n  resetState();\n  nextState.step = 'choose_specialty';\n  nextState.off_topic_count = 0;\n  return result(t('choose_specialty', { options: optionsText(specialties, (item) => specialtyLabel(item.slug, item.label)) }));\n};\n\nconst statusReply = () => {\n  if (!appointments.length) return t('status_none');\n  const list = appointments.map((appointment) =>\n    `• ${fmtDate(appointment.appointment_date)} ${appointment.appointment_time} — ${specialtyLabel(appointment.specialty, appointment.specialty)} with ${appointment.doctor} (${appointment.status})`\n  ).join('\\n');\n  return t('status_list', { list });\n};\n\n// Unsupported message types\nif (!msg.has_text) {\n  return result(t('unsupported'));\n}\n\n// Emergency overrides everything\nif (emergency.test(lower)) {\n  resetState();\n  return result(t('emergency'), { escalation: 'emergency' });\n}\n\n// Language command\nconst langMatch = lower.match(/^\\/lang\\s+(en|id)\\b/);\nif (langMatch) {\n  locale = langMatch[1];\n  nextState.locale = locale;\n  return result(t('lang_set'));\n}\n\n// Commands and idle menu\nif (lower === '/start' || lower === '/menu') {\n  resetState();\n  return result(t('welcome', { name: msg.user_name || 'there' }));\n}\nif (lower === '/book' || lower === '/appointment') {\n  return startBooking();\n}\nif (lower === '/cancel' || lower === '/stop') {\n  resetState();\n  return result(t('canceled'));\n}\nif (lower === '/status' || lower === '/appointments') {\n  return result(statusReply() + (nextState.step !== 'idle' ? t('status_in_flow') : ''));\n}\nif (lower === '/human' || lower === '/agent' || humanIntent.test(lower)) {\n  resetState();\n  return result(t('escalate'), { escalation: 'human_requested' });\n}\n\nif (nextState.step === 'idle') {\n  if (text === '1') return startBooking();\n  if (text === '2') return result(statusReply());\n  if (text === '3') return result(t('clinic_info') + t('menu_nudge'));\n  if (text === '4') {\n    resetState();\n    return result(t('escalate'), { escalation: 'human_requested' });\n  }\n\n  if (/\\b(my appointments|appointments|janji saya|jadwal saya)\\b/.test(lower)) {\n    return result(statusReply());\n  }\n\n  if (bookingIntent.test(lower)) return startBooking();\n\n  if (/\\b(open|hours|close|tutup|buka|jam)\\b/.test(lower)) {\n    return result(t('faq_hours') + t('menu_nudge'));\n  }\n  if (/\\b(address|location|where|alamat|lokasi|dimana)\\b/.test(lower)) {\n    return result(t('faq_address') + t('menu_nudge'));\n  }\n  if (/\\b(price|cost|fee|biaya|harga|tarif)\\b/.test(lower)) {\n    return result(t('faq_price') + t('menu_nudge'));\n  }\n  if (/\\b(parking|parkir)\\b/.test(lower)) {\n    return result(t('faq_parking') + t('menu_nudge'));\n  }\n  if (/^(hi|hello|hey|halo|hai|selamat pagi|selamat siang|selamat malam)\\b/.test(lower)) {\n    resetState();\n    return result(t('welcome', { name: msg.user_name || 'there' }));\n  }\n\n  nextState.off_topic_count = Number(nextState.off_topic_count || 0) + 1;\n  if (nextState.off_topic_count >= 2) {\n    resetState();\n    return result(t('escalate'), { escalation: 'off_topic' });\n  }\n  return result(t('off_topic'));\n}\n\nif (nextState.step === 'choose_specialty') {\n  const specialties = uniqueSpecialties();\n  let index = pickIndex(text, specialties.length);\n  if (index === null) {\n    index = specialties.findIndex((item) =>\n      lower === item.slug || lower.includes(item.slug) || lower.includes(item.label.toLowerCase())\n    );\n    if (index < 0) index = null;\n  }\n  if (index === null) return invalid();\n\n  const specialty = specialties[index];\n  nextState.step = 'choose_date';\n  nextState.specialty = specialty.slug;\n  nextState.failed_attempts = 0;\n  const dates = datesFor(specialty.slug);\n  if (!dates.length) {\n    resetState();\n    return result(t('no_slots'), { escalation: 'no_available_slots' });\n  }\n  return result(t('choose_date', {\n    specialty: specialtyLabel(specialty.slug, specialty.label),\n    options: optionsText(dates, fmtDate)\n  }));\n}\n\nif (nextState.step === 'choose_date') {\n  const dates = datesFor(nextState.specialty);\n  let index = pickIndex(text, dates.length);\n  if (index === null) {\n    const iso = text.match(/\\d{4}-\\d{2}-\\d{2}/);\n    if (iso) index = dates.indexOf(iso[0]);\n    if (index < 0) index = null;\n  }\n  if (index === null) return invalid();\n\n  nextState.slot_date = dates[index];\n  nextState.step = 'choose_time';\n  nextState.failed_attempts = 0;\n  const times = timesFor(nextState.specialty, nextState.slot_date);\n  if (!times.length) {\n    nextState.step = 'choose_date';\n    return result(t('invalid', { prompt: promptForStep() }));\n  }\n  return result(t('choose_time', {\n    date: fmtDate(nextState.slot_date),\n    options: optionsText(times, (time) => time)\n  }));\n}\n\nif (nextState.step === 'choose_time') {\n  const times = timesFor(nextState.specialty, nextState.slot_date);\n  let index = pickIndex(text, times.length);\n  if (index === null) {\n    const wanted = normalizeTime(text);\n    if (wanted) index = times.indexOf(wanted);\n    if (index < 0) index = null;\n  }\n  if (index === null) return invalid();\n\n  const chosenTime = times[index];\n  const slot = slots.find((item) =>\n    item.specialty === nextState.specialty &&\n    item.slot_date === nextState.slot_date &&\n    item.slot_time === chosenTime\n  );\n  if (!slot) return invalid();\n\n  nextState.slot_id = slot.id;\n  nextState.step = 'patient_name';\n  nextState.failed_attempts = 0;\n  return result(t('ask_name'));\n}\n\nif (nextState.step === 'patient_name') {\n  if (text.length < 2 || text.length > 80) return invalid();\n  nextState.patient_name = text;\n  nextState.step = 'confirm';\n  nextState.failed_attempts = 0;\n  return result(promptForStep());\n}\n\nif (nextState.step === 'confirm') {\n  if (noIntent.test(lower)) {\n    resetState();\n    return result(t('canceled'));\n  }\n  if (!yesIntent.test(lower)) return invalid();\n\n  const slot = slotById(nextState.slot_id);\n  if (!slot) {\n    resetState();\n    return result(t('no_slots'), { escalation: 'slot_unavailable' });\n  }\n\n  const appointment = {\n    slot_id: slot.id,\n    patient_name: nextState.patient_name,\n    specialty: slot.specialty,\n    doctor_name: slot.doctor_name,\n    slot_date: slot.slot_date,\n    slot_time: slot.slot_time\n  };\n  const reply = t('booked', {\n    specialty: specialtyLabel(slot.specialty, slot.specialty),\n    doctor: slot.doctor_name,\n    date: fmtDate(slot.slot_date),\n    time: slot.slot_time,\n    name: nextState.patient_name\n  });\n  resetState();\n  return result(reply, { appointment });\n}\n\n// Unknown state: reset and show the menu\nresetState();\nreturn result(t('welcome', { name: msg.user_name || 'there' }));\n"
+      },
+      "id": "a1000000-0000-4000-8000-000000000007",
+      "name": "Route",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        680,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "database",
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "id": "a1000000-0000-4000-8000-000000000008",
+      "name": "Apply Result",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        920,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "RoutineoPgCred01",
+          "name": "Routineo Postgres"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "notify-staff-condition",
+              "leftValue": "={{ $('Route').first().json.notify_staff }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a1000000-0000-4000-8000-000000000009",
+      "name": "Should Notify Staff",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1160,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ $('Route').first().json.staff_chat_id }}",
+        "text": "={{ $('Route').first().json.staff_message }}",
+        "additionalFields": {}
+      },
+      "id": "a1000000-0000-4000-8000-00000000000a",
+      "name": "Notify Staff",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1400,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ $('Normalize').first().json.chat_id }}",
+        "text": "={{ $('Route').first().json.reply }}",
+        "additionalFields": {}
+      },
+      "id": "a1000000-0000-4000-8000-00000000000b",
+      "name": "Send Reply",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1640,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "Telegram Trigger": {
+      "main": [
+        [
+          {
+            "node": "Normalize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize": {
+      "main": [
+        [
+          {
+            "node": "Dedupe Update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dedupe Update": {
+      "main": [
+        [
+          {
+            "node": "Only New Update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Only New Update": {
+      "main": [
+        [
+          {
+            "node": "Ensure Slots",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ensure Slots": {
+      "main": [
+        [
+          {
+            "node": "Load Context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Context": {
+      "main": [
+        [
+          {
+            "node": "Route",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route": {
+      "main": [
+        [
+          {
+            "node": "Apply Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply Result": {
+      "main": [
+        [
+          {
+            "node": "Should Notify Staff",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should Notify Staff": {
+      "main": [
+        [
+          {
+            "node": "Notify Staff",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify Staff": {
+      "main": [
+        [
+          {
+            "node": "Send Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}
